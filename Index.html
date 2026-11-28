@@ -6,21 +6,11 @@
     <meta name="description" content="Sistema de consulta de credenciales para Sistema de Información - SICB">
     <title>Usuarios SICB</title>
     <script src="https://cdn.tailwindcss.com"></script>
-    <script src="https://cdn.jsdelivr.net/npm/@emailjs/browser@3/dist/email.min.js"></script>
     <script>
-        // Configuración de EmailJS
-        const _0x2f8d=['init','service_d1xyqlc','template_hb7r3lh','SuuTAf-VVQFnsM8ed'];
-        (function(){
-            try {
-                emailjs.init(_0x2f8d[3]);
-                console.log('Sistema inicializado correctamente');
-            } catch (error) {
-                console.error('Error de inicialización:', error);
-                mostrarError('Error al inicializar el sistema');
-            }
-        })();
+        // URL del Apps Script de SICB (doPost). Reemplázala por la de tu nueva implementación.
+        const WORKER_URL = 'https://script.google.com/macros/s/AKfycbxGBvM14JxxEZ7WECAk-TT9EeE3eKxe977B1JtCoLqY_2unFr8rxFu0c_KGtrx-5R3BDw/exec';
 
-        // Almacenamiento localStorage
+        // Límite de intentos en el navegador (3 intentos cada 5 minutos)
         class RateLimiter {
             constructor(maxAttempts, timeWindow) {
                 this.maxAttempts = maxAttempts;
@@ -28,138 +18,89 @@
             }
 
             getAttempts(key) {
-                const attempts = localStorage.getItem(key);
-                return attempts ? JSON.parse(attempts) : [];
+                try {
+                    const attempts = localStorage.getItem(key);
+                    return attempts ? JSON.parse(attempts) : [];
+                } catch (e) { return []; }
             }
 
             setAttempts(key, attempts) {
-                localStorage.setItem(key, JSON.stringify(attempts));
+                try { localStorage.setItem(key, JSON.stringify(attempts)); } catch (e) {}
             }
 
             canAttempt(key) {
-                const attempts = this.getAttempts(key);
                 const now = Date.now();
-                const recentAttempts = attempts.filter(time => now - time < this.timeWindow);
-                
+                const recentAttempts = this.getAttempts(key).filter(time => now - time < this.timeWindow);
                 if (recentAttempts.length >= this.maxAttempts) {
+                    this.setAttempts(key, recentAttempts);
                     return false;
                 }
-
                 recentAttempts.push(now);
                 this.setAttempts(key, recentAttempts);
                 return true;
             }
 
             getTimeRemaining(key) {
-                const attempts = this.getAttempts(key);
-                if (attempts.length === 0) return 0;
-                
                 const now = Date.now();
-                const oldestAttempt = attempts[0];
-                return Math.max(0, this.timeWindow - (now - oldestAttempt));
+                const attempts = this.getAttempts(key).filter(time => now - time < this.timeWindow);
+                if (attempts.length === 0) return 0;
+                return Math.max(0, this.timeWindow - (now - attempts[0]));
             }
         }
 
-        const rateLimiter = new RateLimiter(3, 300000); // 3 intentos cada 5 minutos
+        const rateLimiter = new RateLimiter(3, 300000);
 
-        // Función envío de datos
+        // Función principal para manejar el envío de datos
         async function enviarDatos(event) {
             event.preventDefault();
             const form = event.target;
             const correo = form.correo.value.toLowerCase().trim();
             const submitButton = form.querySelector('button[type="submit"]');
 
+            if (!validarCorreo(correo)) {
+                mostrarError('Por favor, ingrese un correo electrónico válido.');
+                return;
+            }
+
+            const rateLimitKey = `attempts_${btoa(correo)}`;
+            if (!rateLimiter.canAttempt(rateLimitKey)) {
+                const timeRemaining = Math.ceil(rateLimiter.getTimeRemaining(rateLimitKey) / 1000);
+                mostrarError(`Demasiados intentos. Por favor espere ${timeRemaining} segundos.`);
+                return;
+            }
+
             try {
-                // Validaciones
-                if (!validarCorreo(correo)) {
-                    throw new Error('Por favor, ingrese un correo electrónico válido.');
-                }
-
-                const rateLimitKey = `attempts_${btoa(correo)}`;
-                if (!rateLimiter.canAttempt(rateLimitKey)) {
-                    const timeRemaining = Math.ceil(rateLimiter.getTimeRemaining(rateLimitKey) / 1000);
-                    throw new Error(`Demasiados intentos. Por favor espere ${timeRemaining} segundos.`);
-                }
-
                 deshabilitarFormulario(true, submitButton);
                 mostrarCargando(true);
 
-                const usuarioData = await buscarUsuario(correo);
-                if (!usuarioData) {
-                    throw new Error('Correo no encontrado en nuestra base de datos');
+                const response = await fetch(WORKER_URL, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                    body: JSON.stringify({ correo }),
+                });
+
+                const data = await response.json();
+
+                // Apps Script siempre responde 200, por eso se revisa también data.error
+                if (response.ok && !data.error) {
+                    mostrarExito(data.mensaje || 'Credenciales enviadas exitosamente a tu correo');
+                    form.reset();
+                } else {
+                    mostrarError(data.error || 'No se pudo procesar tu solicitud.');
                 }
-
-                await enviarCorreo(usuarioData);
-                mostrarExito('Credenciales enviadas exitosamente a tu correo');
-                form.reset();
-
             } catch (error) {
-                console.error('Error:', error);
-                mostrarError(error.message);
+                console.error('Error en el proceso:', error);
+                mostrarError('Ocurrió un error al procesar tu solicitud. Por favor, intenta nuevamente más tarde.');
             } finally {
                 mostrarCargando(false);
                 deshabilitarFormulario(false, submitButton);
             }
         }
 
-        // Validar correo 
+        // Validar correo
         function validarCorreo(correo) {
             const re = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
             return re.test(correo);
-        }
-
-        // Búsqueda de usuario
-        async function buscarUsuario(correo) {
-            const url = 'https://script.google.com/macros/s/AKfycbz6dyY1_-Tyojnoe5DrJKSFrQq56rC2ZbAakKYp9uDCkFuW05qzuZZHg-l-CPOBCnrcgw/exec';
-            const cacheKey = 'userData';
-            const cacheExpiry = 5 * 60 * 1000; // 5 minutos
-
-            let data;
-            const cachedData = localStorage.getItem(cacheKey);
-            const cacheTimestamp = localStorage.getItem(cacheKey + '_timestamp');
-
-            if (cachedData && cacheTimestamp && Date.now() - parseInt(cacheTimestamp) < cacheExpiry) {
-                data = JSON.parse(cachedData);
-            } else {
-                try {
-                    const response = await fetch(url);
-                    if (!response.ok) throw new Error('Error en la conexión');
-                    data = await response.json();
-                    localStorage.setItem(cacheKey, JSON.stringify(data));
-                    localStorage.setItem(cacheKey + '_timestamp', Date.now().toString());
-                } catch (error) {
-                    console.error('Error al obtener datos:', error);
-                    throw new Error('Error al consultar la base de datos');
-                }
-            }
-
-            return data.find(entry => entry.Correo.toLowerCase() === correo.toLowerCase());
-        }
-
-        // Envío de correo
-        async function enviarCorreo(usuarioData) {
-            const maxRetries = 2;
-            let retries = 0;
-
-            while (retries <= maxRetries) {
-                try {
-                    const templateParams = {
-                        to_email: usuarioData.Correo,
-                        to_name: usuarioData.Nombre || 'Usuario',
-                        to_usuario: usuarioData.Usuario || 'No disponible',
-                        to_password: usuarioData.Password || 'No disponible'            
-                    };
-
-                    await emailjs.send(_0x2f8d[1], _0x2f8d[2], templateParams);
-                    return;
-                } catch (error) {
-                    retries++;
-                    if (retries > maxRetries) {
-                        throw new Error('Error al enviar el correo. Por favor intente más tarde.');
-                    }
-                    await new Promise(resolve => setTimeout(resolve, 1000 * retries));
-                }
-            }
         }
 
         // Funciones UI
@@ -173,8 +114,8 @@
         function deshabilitarFormulario(deshabilitar, submitButton) {
             submitButton.disabled = deshabilitar;
             submitButton.style.opacity = deshabilitar ? '0.7' : '1';
-            submitButton.textContent = deshabilitar ? 'Procesando...' : 'Consultar Credenciales';
-            
+            submitButton.textContent = deshabilitar ? 'Procesando...' : 'Consultar Credenciales de Ingreso';
+
             const emailInput = document.getElementById('correo');
             emailInput.disabled = deshabilitar;
         }
